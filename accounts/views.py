@@ -1,5 +1,6 @@
 import os
 import random
+import secrets
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import update_session_auth_hash
 from django.contrib.auth.decorators import login_required
@@ -7,14 +8,15 @@ from django.contrib.auth.password_validation import validate_password
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db.models import Sum, Count, Q
+from django.http import HttpResponse, Http404
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from datetime import timedelta
 from django.conf import settings
 
 from .audit import log_action
 from .decorators import admin_required, manager_required
 from .models import User, AuditLog
-from django.http import HttpResponse
 
 
 def dashboard(request):
@@ -266,86 +268,145 @@ def user_change_role(request, pk):
 
 
 def _generate_captcha(request):
-    """Genera una operación aritmética simple y guarda la respuesta en sesión."""
-    a = random.randint(1, 9)
-    b = random.randint(1, 9)
-    ops = [
-        (f'{a} + {b}', a + b),
-        (f'{a + b} - {b}', a),
-        (f'{a} × {b}', a * b),
-    ]
-    question, answer = random.choice(ops)
-    request.session['captcha_answer'] = answer
-    return question
+    """Genera un código CAPTCHA alfanumérico y lo guarda en sesión."""
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    answer = ''.join(secrets.choice(alphabet) for _ in range(6))
+    request.session['password_reset_captcha'] = answer
+    return answer
 
 
 def password_reset_captcha(request):
-    """Vista única de restablecimiento: paso 1 captcha, paso 2 nueva contraseña.
-
-    El paso se determina exclusivamente por el campo oculto 'form_step' del POST.
-    Un GET siempre muestra el paso 1 (captcha), sin depender de sesión.
-    """
+    """Gestiona los pasos de usuario, CAPTCHA y nueva contraseña."""
     if request.method == 'POST':
         form_step = request.POST.get('form_step', '1')
 
-        # ── PASO 1: verificar captcha ──────────────────────────────────────────
         if form_step == '1':
-            user_answer = request.POST.get('captcha_answer', '').strip()
-            expected    = request.session.get('captcha_answer')
-            try:
-                captcha_ok = int(user_answer) == expected
-            except (ValueError, TypeError):
-                captcha_ok = False
-
-            if not captcha_ok:
+            username = request.POST.get('username', '').strip()
+            if not username:
                 return render(request, 'account/password_reset.html', {
                     'step': 1,
-                    'captcha_question': _generate_captcha(request),
-                    'captcha_error': 'Respuesta incorrecta. Inténtalo de nuevo.',
+                    'username_error': 'Ingresa tu nombre de usuario.',
                 })
 
-            # Captcha correcto → mostrar directamente el paso 2
-            request.session.pop('captcha_answer', None)
+            if not User.objects.filter(username=username, is_active=True).exists():
+                return render(request, 'account/password_reset.html', {
+                    'step': 1,
+                    'username_value': username,
+                    'username_error': 'No existe ningún usuario activo con ese nombre.',
+                })
+
+            request.session['password_reset_username'] = username
+            request.session['password_reset_captcha_verified'] = False
+            _generate_captcha(request)
             return render(request, 'account/password_reset.html', {'step': 2})
 
-        # ── PASO 2: cambiar contraseña ─────────────────────────────────────────
         if form_step == '2':
-            username  = request.POST.get('username', '').strip()
-            password1 = request.POST.get('password1', '')
-            password2 = request.POST.get('password2', '')
-            errors    = {}
+            username = request.session.get('password_reset_username')
+            if not username:
+                return redirect('account_reset_password')
 
-            try:
-                user_obj = User.objects.get(username=username, is_active=True)
-            except User.DoesNotExist:
-                errors['username'] = 'No existe ningún usuario activo con ese nombre.'
+            if request.POST.get('captcha_action') == 'back':
+                request.session.pop('password_reset_username', None)
+                request.session.pop('password_reset_captcha', None)
+                request.session.pop('password_reset_captcha_verified', None)
+                return redirect('account_reset_password')
 
-            if not errors:
-                if len(password1) < 8:
-                    errors['password1'] = 'La contraseña debe tener al menos 8 caracteres.'
-                elif password1 != password2:
-                    errors['password2'] = 'Las contraseñas no coinciden.'
+            if request.POST.get('captcha_action') == 'refresh':
+                _generate_captcha(request)
+                return render(request, 'account/password_reset.html', {'step': 2})
 
-            if not errors:
-                user_obj.set_password(password1)
+            expected = request.session.get('password_reset_captcha')
+            user_answer = request.POST.get('captcha_answer', '').strip().upper()
+            if not expected or not secrets.compare_digest(user_answer, expected):
+                _generate_captcha(request)
+                return render(request, 'account/password_reset.html', {
+                    'step': 2,
+                    'captcha_error': 'Código incorrecto. Inténtalo de nuevo.',
+                })
+
+            request.session['password_reset_captcha_verified'] = True
+            request.session.pop('password_reset_captcha', None)
+            return render(request, 'account/password_reset.html', {'step': 3})
+
+        if form_step == '3':
+            username = request.session.get('password_reset_username')
+            if not username or not request.session.get('password_reset_captcha_verified'):
+                return redirect('account_reset_password')
+
+            user_obj = User.objects.filter(username=username, is_active=True).first()
+            if user_obj is None:
+                request.session.pop('password_reset_username', None)
+                request.session.pop('password_reset_captcha_verified', None)
+                return render(request, 'account/password_reset.html', {
+                    'step': 1,
+                    'username_error': 'No existe ningún usuario activo con ese nombre.',
+                })
+
+            from .forms import UserResetPasswordForm
+            form = UserResetPasswordForm(request.POST, user=user_obj)
+            if form.is_valid():
+                user_obj.set_password(form.cleaned_data['password1'])
                 user_obj.save()
+                request.session.pop('password_reset_username', None)
+                request.session.pop('password_reset_captcha_verified', None)
                 messages.success(request, 'Contraseña actualizada. Ya puedes iniciar sesión.')
                 return redirect('account_login')
 
+            errors = {
+                field: error_list[0]
+                for field, error_list in form.errors.items()
+            }
             return render(request, 'account/password_reset.html', {
-                'step': 2,
+                'step': 3,
                 'errors': errors,
-                'username_value': username,
             })
 
-    # GET (o form_step no reconocido) → siempre paso 1
-    # Limpiamos cualquier rastro de sesión anterior
-    request.session.pop('captcha_verified', None)
-    request.session.pop('captcha_answer', None)
-    return render(request, 'account/password_reset.html', {
-        'step': 1,
-        'captcha_question': _generate_captcha(request),
-    })
+    request.session.pop('password_reset_username', None)
+    request.session.pop('password_reset_captcha', None)
+    request.session.pop('password_reset_captcha_verified', None)
+    return render(request, 'account/password_reset.html', {'step': 1})
+
+
+@never_cache
+def password_reset_captcha_image(request):
+    """Devuelve el CAPTCHA de la sesión como SVG con ruido visual."""
+    code = request.session.get('password_reset_captcha')
+    if not code:
+        raise Http404('No hay un CAPTCHA activo.')
+
+    chars = []
+    for index, character in enumerate(code):
+        x = 35 + index * 43
+        y = random.randint(63, 78)
+        angle = random.randint(-18, 18)
+        chars.append(
+            f'<text x="{x}" y="{y}" transform="rotate({angle} {x} {y})" '
+            'font-family="Arial, sans-serif" font-size="48" font-weight="700" '
+            f'fill="#7187b5">{character}</text>'
+        )
+
+    noise = []
+    for _ in range(35):
+        x = random.randint(8, 292)
+        y = random.randint(8, 102)
+        radius = random.randint(1, 2)
+        noise.append(f'<circle cx="{x}" cy="{y}" r="{radius}" fill="#7890bd"/>')
+    for _ in range(4):
+        x1, y1 = random.randint(0, 300), random.randint(0, 110)
+        x2, y2 = random.randint(0, 300), random.randint(0, 110)
+        noise.append(
+            f'<path d="M{x1} {y1} L{x2} {y2}" stroke="#8da0c3" '
+            'stroke-width="1.5" opacity=".7"/>'
+        )
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="110" '
+        'viewBox="0 0 300 110">'
+        '<rect width="300" height="110" rx="18" fill="#fffef0"/>'
+        f'{"".join(noise)}{"".join(chars)}'
+        '</svg>'
+    )
+    return HttpResponse(svg, content_type='image/svg+xml')
 
 
 @login_required
